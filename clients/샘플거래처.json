@@ -1,0 +1,7 @@
+{
+  "name": "샘플거래처",
+  "default_mode": "quick",
+  "ai_type": "auto",
+  "cover_type": "single",
+  "source_folder": "샘플거래처"
+}

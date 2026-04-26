@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>PDF 비교 리포트 — {{ client }} / {{ filename }}</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: 'Malgun Gothic', sans-serif; background: #1a1a2e; color: #e0e0e0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+/* ── 상단 툴바 ── */
+#toolbar {
+  display: flex; align-items: center; gap: 12px; padding: 8px 16px;
+  background: #16213e; border-bottom: 1px solid #0f3460; flex-shrink: 0; flex-wrap: wrap;
+}
+#toolbar h1 { font-size: 14px; font-weight: 600; color: #e94560; margin-right: 8px; }
+.badge { padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 700; }
+.badge-mode-quick { background: #0f3460; color: #53d8fb; }
+.badge-mode-deep  { background: #3a0f3c; color: #ff79c6; }
+.badge-ng   { background: #e94560; color: #fff; }
+.badge-ok   { background: #28a745; color: #fff; }
+.stat { font-size: 12px; color: #aaa; }
+.stat strong { color: #fff; }
+#btn-orig {
+  margin-left: auto; padding: 5px 14px; border: 1px solid #e94560;
+  background: transparent; color: #e94560; border-radius: 6px; cursor: pointer; font-size: 12px;
+  transition: all 0.2s;
+}
+#btn-orig.active { background: #e94560; color: #fff; }
+#btn-orig:hover { background: #e94560; color: #fff; }
+.ts { font-size: 11px; color: #555; }
+
+/* ── 본문 레이아웃 ── */
+#main { display: flex; flex: 1; overflow: hidden; }
+
+/* ── 좌측 썸네일 패널 ── */
+#thumbs {
+  width: 110px; overflow-y: auto; background: #16213e;
+  border-right: 1px solid #0f3460; padding: 8px 4px; flex-shrink: 0;
+}
+.thumb {
+  cursor: pointer; border: 2px solid transparent; border-radius: 4px;
+  margin-bottom: 6px; padding: 2px; text-align: center; transition: border-color 0.15s;
+}
+.thumb:hover { border-color: #53d8fb; }
+.thumb.active { border-color: #53d8fb; }
+.thumb.ng { border-color: #e94560 !important; }
+.thumb img { width: 100%; display: block; border-radius: 2px; }
+.thumb .pg-label { font-size: 10px; color: #888; margin-top: 2px; }
+.thumb.ng .pg-label { color: #e94560; font-weight: 700; }
+
+/* ── 우측 뷰어 ── */
+#viewer {
+  flex: 1; overflow: hidden; position: relative; cursor: grab; background: #111;
+  display: flex; align-items: center; justify-content: center;
+}
+#viewer.grabbing { cursor: grabbing; }
+
+#canvas-wrap {
+  position: relative; transform-origin: center center;
+  user-select: none;
+}
+#canvas-wrap img { display: block; max-width: none; }
+
+/* SVG 오버레이 — 이미지와 동일 크기 */
+#diff-svg {
+  position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+  pointer-events: none; overflow: visible;
+}
+.diff-circle {
+  fill: none; stroke: #ff2244; stroke-width: 3;
+  filter: drop-shadow(0 0 6px #ff2244);
+}
+
+/* ── 페이지 없음 메시지 ── */
+#no-page { color: #e94560; font-size: 16px; text-align: center; padding: 40px; }
+</style>
+</head>
+<body>
+
+<!-- 툴바 -->
+<div id="toolbar">
+  <h1>PDF DIFF</h1>
+  <span class="badge badge-mode-{{ mode }}">{{ mode | upper }}</span>
+  <span class="badge {{ 'badge-ng' if total_ng > 0 else 'badge-ok' }}">
+    NG {{ total_ng }} / {{ pages | length }} 페이지
+  </span>
+  <span class="stat"><strong>{{ client }}</strong> &mdash; {{ filename }}</span>
+  <button id="btn-orig" onclick="toggleOrig()">원본 보기</button>
+  <span class="ts">{{ timestamp }}</span>
+</div>
+
+<!-- 본문 -->
+<div id="main">
+
+  <!-- 썸네일 -->
+  <div id="thumbs">
+    {% for p in pages %}
+    <div class="thumb {{ 'ng' if p.status == 'NG' else '' }}" id="th-{{ p.page }}"
+         onclick="goPage({{ loop.index0 }})">
+      <img src="data:image/png;base64,{{ p.thumb_b64 }}" alt="p{{ p.page }}">
+      <div class="pg-label">{{ p.page }}p {{ p.status }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  <!-- 뷰어 -->
+  <div id="viewer">
+    <div id="no-page" style="display:none">출력본 없음 (누락 페이지)</div>
+    <div id="canvas-wrap">
+      <img id="img-main" src="" alt="" draggable="false">
+      <svg id="diff-svg" id="diff-svg"></svg>
+    </div>
+  </div>
+
+</div>
+
+<script>
+// ── 데이터 ──
+const PAGES = {{ pages_json }};
+let currentIdx = 0;
+let showOrig = false;
+
+// ── 줌/패닝 상태 ──
+let zoom = 1.0;
+let panX = 0, panY = 0;
+let dragging = false, dragStartX = 0, dragStartY = 0, panStartX = 0, panStartY = 0;
+
+const viewer   = document.getElementById('viewer');
+const wrap     = document.getElementById('canvas-wrap');
+const imgMain  = document.getElementById('img-main');
+const svg      = document.getElementById('diff-svg');
+const noPage   = document.getElementById('no-page');
+
+function applyTransform() {
+  wrap.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+}
+
+function drawDiffs(page) {
+  svg.innerHTML = '';
+  if (showOrig || !page.diffs || page.diffs.length === 0) return;
+  const iw = imgMain.naturalWidth;
+  const ih = imgMain.naturalHeight;
+  svg.setAttribute('viewBox', `0 0 ${iw} ${ih}`);
+
+  page.diffs.forEach(d => {
+    if (d.r === 0) return;
+    // 원 반지름을 줌과 반비례 — SVG viewBox 기준이므로 화면 크기는 일정
+    const r = Math.max(d.r, 20);
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', d.cx);
+    circle.setAttribute('cy', d.cy);
+    circle.setAttribute('r',  r);
+    circle.setAttribute('class', 'diff-circle');
+    // 줌 반비례: SVG 좌표계에서 stroke-width도 역보정
+    circle.style.strokeWidth = `${3 / zoom}px`;
+    svg.appendChild(circle);
+  });
+}
+
+function goPage(idx) {
+  if (idx < 0 || idx >= PAGES.length) return;
+  currentIdx = idx;
+  const page = PAGES[idx];
+
+  // 썸네일 active
+  document.querySelectorAll('.thumb').forEach(t => t.classList.remove('active'));
+  const th = document.getElementById('th-' + page.page);
+  if (th) { th.classList.add('active'); th.scrollIntoView({block:'nearest'}); }
+
+  if (!page.out_b64) {
+    noPage.style.display = 'block';
+    wrap.style.display = 'none';
+    return;
+  }
+  noPage.style.display = 'none';
+  wrap.style.display = 'block';
+
+  imgMain.src = showOrig
+    ? 'data:image/png;base64,' + page.orig_b64
+    : 'data:image/png;base64,' + page.out_b64;
+
+  imgMain.onload = () => {
+    svg.setAttribute('viewBox', `0 0 ${imgMain.naturalWidth} ${imgMain.naturalHeight}`);
+    drawDiffs(page);
+  };
+
+  // 줌/패닝 초기화
+  zoom = 1.0; panX = 0; panY = 0;
+  applyTransform();
+}
+
+function toggleOrig() {
+  showOrig = !showOrig;
+  document.getElementById('btn-orig').classList.toggle('active', showOrig);
+  goPage(currentIdx);
+}
+
+// ── 마우스 휠 줌 ──
+viewer.addEventListener('wheel', e => {
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 1.15 : 0.87;
+  zoom = Math.min(Math.max(zoom * delta, 0.2), 10);
+
+  // 줌 변경 후 SVG 원 크기 역보정
+  const page = PAGES[currentIdx];
+  if (page) drawDiffs(page);
+  applyTransform();
+}, { passive: false });
+
+// ── 마우스 드래그 패닝 ──
+viewer.addEventListener('mousedown', e => {
+  dragging = true;
+  dragStartX = e.clientX; dragStartY = e.clientY;
+  panStartX = panX; panStartY = panY;
+  viewer.classList.add('grabbing');
+});
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  panX = panStartX + (e.clientX - dragStartX);
+  panY = panStartY + (e.clientY - dragStartY);
+  applyTransform();
+});
+window.addEventListener('mouseup', () => {
+  dragging = false;
+  viewer.classList.remove('grabbing');
+});
+
+// ── 키보드 네비게이션 ──
+window.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'PageDown') goPage(currentIdx + 1);
+  if (e.key === 'ArrowLeft'  || e.key === 'PageUp')   goPage(currentIdx - 1);
+});
+
+// ── 초기 렌더 ──
+goPage(0);
+</script>
+</body>
+</html>
